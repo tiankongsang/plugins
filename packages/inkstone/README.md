@@ -146,10 +146,16 @@ magpie plugin add @magpie-community/opencode-inkstone-auth
 `auth.json` 里（明文）。`uaa-token` 等于网页登录态，能查看余额、创建 Key、
 领取墨点：**不要分享 `auth.json`，不要把 token 贴到公开的截图或日志里**。
 
-**专用浏览器 profile**（里面是活的登录态，等同一个能操作你账号的浏览器）：
+**专用浏览器 profile**（里面是活的登录态，等同一个能操作你账号的浏览器）。
+每次浏览器登录成功后，插件把这份登录态归档成**一个账号一份**的目录，静默续期
+只读自己账号的那份，多账号互不串号：
 
-- Windows：`%LOCALAPPDATA%\magpie\inkstone-browser`
-- macOS / Linux：`$XDG_CONFIG_HOME/magpie/inkstone-browser`（默认 `~/.config/magpie/inkstone-browser`）
+- Windows：`%LOCALAPPDATA%\magpie\inkstone-browser-<账号>`
+- macOS / Linux：`$XDG_CONFIG_HOME/magpie/inkstone-browser-<账号>`（默认 `~/.config/magpie/inkstone-browser-<账号>`）
+- 共享目录 `...\inkstone-browser` 只用于当次登录窗口，并保留为没有账号目录的
+  旧登录态的兜底；旧账号在下次成功重登后会迁移到自己的账号目录。
+- 设置 `MAGPIE_INKSTONE_PROFILE` 后，共享目录用该值，账号目录是其兄弟
+  `<MAGPIE_INKSTONE_PROFILE>-<账号>`，而不是其子目录。
 
 插件不把 token 写到任何其他地方；这个 profile 只用于登录/续期，删掉它只是
 退出登录态，不影响 auth.json 里的 Key。
