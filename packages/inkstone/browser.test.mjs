@@ -178,4 +178,3 @@ test('the window title is read on Windows only, even when it already shows the c
     try { child.kill() } catch {}
   }
 })
-
