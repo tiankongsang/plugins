@@ -4,7 +4,7 @@
 // port-file → CDP cookie read → graceful close → key creation path runs here.
 import "./nonet.mjs"
 import { execSync } from "node:child_process"
-import { mkdtempSync, mkdirSync, rmSync, existsSync, readFileSync, renameSync, readdirSync } from "node:fs"
+import { mkdtempSync, mkdirSync, rmSync, existsSync, readFileSync, renameSync, readdirSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test"
@@ -234,6 +234,35 @@ test("the reuse method keeps a pasted key instead of creating one", async () => 
   // the pasted key is kept: nothing was created on the console
   expect(keys.length).toBe(0)
 }, 60_000)
+
+test("a slot's first sign-in uses a fresh profile; a re-login reuses that account's profile", async () => {
+  f = fakeInkStone()
+  serveKeyRoutes()
+  // magpie hands the plugin the account key of this sign-in: a new key when
+  // the user adds an account, the account's own key when they re-login.
+  const slot = "intern-inkstone#t1"
+  const p = await InkStoneAuthPlugin(
+    { client: { auth: { set: async () => {} } }, magpie: { account: () => slot } },
+    { browser: fakeExe, loginTimeoutMs: 30_000, waitForLogin: async () => "console" },
+  )
+  const browser = p.auth.methods[0]
+  const slotDir = `${profile}-intern-inkstone-t1`
+  try {
+    const first = await browser.authorize({}).callback("", {})
+    expect(first.type).toBe("success")
+    expect(first.profileKey).toBe(slot)
+    // the sign-in is archived under the slot's own directory, and that is
+    // what silent renewal later reads
+    expect(existsSync(slotDir)).toBe(true)
+    writeFileSync(join(slotDir, "reused-marker"), "1")
+    const second = await browser.authorize({}).callback("", {})
+    expect(second.type).toBe("success")
+    // re-login reused the directory instead of archiving over it
+    expect(readFileSync(join(slotDir, "reused-marker"), "utf8")).toBe("1")
+  } finally {
+    rmSync(slotDir, { recursive: true, force: true })
+  }
+}, 90_000)
 
 test("off Windows the production wiring closes the window on a new cookie", async () => {
   // B4 (third-round review): the real signInWithBrowser path with NO injected
