@@ -34,7 +34,9 @@ import { precheckImages, rewriteBodyChanged, rewriteBodyObj, translateError } fr
 import {
   accountProfileDir,
   archiveProfile,
+  oneOffProfileDir,
   profileDir,
+  removeProfile,
   readUaaToken,
   requireBrowser,
   renewSilently,
@@ -185,6 +187,20 @@ export async function InkStoneAuthPlugin({ client, magpie } = {}, options = {}) 
   const createKeyOn = () => opt("create_key", true)
   const pruneOn = () => opt("prune_keys", true)
   const keepSignInOn = () => opt("keep_sign_in", true)
+
+  /**
+   * 宿主给这次登录分配的 account slot（`authorize` 的 AsyncLocalStorage
+   * scope）：已有账号重新登录是它自己的 key，添加账号则是一个新 key。
+   * 拿不到（OpenCode、旧版 magpie）时返回空串，走原来的共享 profile 逻辑。
+   */
+  const signingAccount = () => {
+    try {
+      const key = magpie?.account?.(PROVIDER_ID)
+      return typeof key === "string" ? key.trim() : ""
+    } catch {
+      return ""
+    }
+  }
   const loginTimeoutMs = optNum(options.loginTimeoutMs, DEFAULT_LOGIN_TIMEOUT_MS)
   // an injection point for tests (the fake browser has no window title to
   // poll): hosts never pass it, so the real window-title wait always runs
@@ -425,51 +441,72 @@ export async function InkStoneAuthPlugin({ client, magpie } = {}, options = {}) 
           : "A browser window opens on the InkStone console. Sign in there (password, SMS or QR code); the plugin watches the profile's cookie store and closes the window itself within about half a minute of the console session landing (Chrome writes cookies to disk on a timer) — you can leave the window open. After the sign-in the plugin creates an ink-* API key on your account — the plaintext is shown once, and the plugin keeps it for you.",
       method: "auto",
       async callback(_code, { signal } = {}) {
-        let token = ""
+        // 这次的 profile 由宿主给的 account slot 决定：
+        //   - 已有账号重登：slot 目录已存在 → 复用它（会话还在就少一次完整登录）；
+        //   - 添加账号：slot 是新的、目录还不存在 → 用全新的临时 profile，
+        //     绝不继承共享 profile 里上一个账号的登录态；成功后归档到这个 slot。
+        // 没有 slot 的宿主（OpenCode、旧版 magpie）保持原来的共享 profile 行为。
+        let keep = false
+        let slot = ""
+        let reuse = ""
+        let fresh = ""
         try {
-          token = await signInWithBrowser({
-            browserPath,
-            keepSignIn: keepSignInOn(),
-            timeoutMs: loginTimeoutMs,
-            waitForLogin: typeof waitForLogin === "function" ? waitForLogin : undefined,
-            signal,
-            log,
-          })
-        } catch (e) {
-          if (e?.cancelled) return { type: "failed", error: "the sign-in was cancelled" }
-          return { type: "failed", error: cleanDetail(`InkStone sign-in: ${e?.message ?? e}`) }
-        }
-        try {
-          const user = await usersValidate(token).catch(() => null)
-          const data = user?.data ?? {}
-          const username = firstNonEmpty(data.name, data.username, data.nickname, data.phone, data.email)
-          // 如果账号段读不出，拿 token 的指纹兜底：保证两账号前缀永远不撞。
-          const accountIdent = username || `anon-${fingerprint(token).slice(0, 8)}`
-          const profileKey = accountIdent
-          const apiKey = await ensureKey(token, accountIdent, {
-            apiKey: pasted,
-            create: createKeyOn(),
-            prune: pruneOn(),
-            log,
-          })
-          // 登录窗口用的是共享 profile；把刚写下的会话归档到账号专属目录，
-          // 之后的静默续期只读这份账号专属目录，多账号互不串号。
-          if (keepSignInOn()) archiveProfile(profileDir(), profileKey, { log })
-          return {
-            type: "success",
-            access: apiKey,
-            refresh: "",
-            expires: 0,
-            apiKey,
-            uaaToken: token,
-            accountId: username || `inkstone-${fingerprint(apiKey)}`,
-            username,
-            profileKey,
-            source: "browser",
-            metadata: { apiKey, uaaToken: token, accountId: username || `inkstone-${fingerprint(apiKey)}`, username, profileKey, source: "browser" },
+          keep = keepSignInOn()
+          slot = keep ? signingAccount() : ""
+          const slotDir = slot ? accountProfileDir(slot) : ""
+          reuse = slotDir && existsSync(slotDir) ? slotDir : ""
+          fresh = slot && !reuse ? oneOffProfileDir() : ""
+          const signInProfile = reuse || fresh || (keep ? profileDir() : undefined)
+          let token = ""
+          try {
+            token = await signInWithBrowser({
+              browserPath,
+              keepSignIn: keep,
+              profile: signInProfile,
+              timeoutMs: loginTimeoutMs,
+              waitForLogin: typeof waitForLogin === "function" ? waitForLogin : undefined,
+              signal,
+              log,
+            })
+          } catch (e) {
+            if (e?.cancelled) return { type: "failed", error: "the sign-in was cancelled" }
+            return { type: "failed", error: cleanDetail(`InkStone sign-in: ${e?.message ?? e}`) }
           }
-        } catch (e) {
-          return { type: "failed", error: cleanDetail(`InkStone sign-in: ${e?.message ?? e}`) }
+          try {
+            const user = await usersValidate(token).catch(() => null)
+            const data = user?.data ?? {}
+            const username = firstNonEmpty(data.name, data.username, data.nickname, data.phone, data.email)
+            // 如果账号段读不出，拿 token 的指纹兜底：保证两账号前缀永远不撞。
+            const accountIdent = username || `anon-${fingerprint(token).slice(0, 8)}`
+            // 有 slot 就以 slot 为 profile key：静默续期读的就是这次登录的账号目录。
+            const profileKey = slot || accountIdent
+            const apiKey = await ensureKey(token, accountIdent, {
+              apiKey: pasted,
+              create: createKeyOn(),
+              prune: pruneOn(),
+              log,
+            })
+            // 把这次登录的会话归档到账号专属目录，之后的静默续期只读它。
+            if (keep) archiveProfile(reuse || fresh || profileDir(), profileKey, { log })
+            return {
+              type: "success",
+              access: apiKey,
+              refresh: "",
+              expires: 0,
+              apiKey,
+              uaaToken: token,
+              accountId: username || `inkstone-${fingerprint(apiKey)}`,
+              username,
+              profileKey,
+              source: "browser",
+              metadata: { apiKey, uaaToken: token, accountId: username || `inkstone-${fingerprint(apiKey)}`, username, profileKey, source: "browser" },
+            }
+          } catch (e) {
+            return { type: "failed", error: cleanDetail(`InkStone sign-in: ${e?.message ?? e}`) }
+          }
+        } finally {
+          // 一次性登录目录已经归档（或登录失败）：别把它留在磁盘上。
+          if (fresh) await removeProfile(fresh)
         }
       },
     }
