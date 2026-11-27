@@ -147,15 +147,26 @@ magpie plugin add @magpie-community/opencode-inkstone-auth
 领取墨点：**不要分享 `auth.json`，不要把 token 贴到公开的截图或日志里**。
 
 **专用浏览器 profile**（里面是活的登录态，等同一个能操作你账号的浏览器）。
-每次浏览器登录成功后，插件把这份登录态归档成**一个账号一份**的目录，静默续期
-只读自己账号的那份，多账号互不串号：
+每次浏览器登录成功后，插件把这份登录态归档成**一个账号一份**的目录（目录名用
+magpie 给这个登录的账号 key，例如 `inkstone-browser-intern-inkstone`、
+`inkstone-browser-intern-inkstone-ab12cd`），静默续期只读自己账号的那份，
+多账号互不串号：
 
-- Windows：`%LOCALAPPDATA%\magpie\inkstone-browser-<账号>`
-- macOS / Linux：`$XDG_CONFIG_HOME/magpie/inkstone-browser-<账号>`（默认 `~/.config/magpie/inkstone-browser-<账号>`）
-- 共享目录 `...\inkstone-browser` 只用于当次登录窗口，并保留为没有账号目录的
-  旧登录态的兜底；旧账号在下次成功重登后会迁移到自己的账号目录。
+- Windows：`%LOCALAPPDATA%\magpie\inkstone-browser-<账号 key>`
+- macOS / Linux：`$XDG_CONFIG_HOME/magpie/inkstone-browser-<账号 key>`（默认 `~/.config/magpie/inkstone-browser-<账号 key>`）
+- 共享目录 `...\inkstone-browser` 只用于开头那次登录窗口，并保留为没有账号目录
+  的旧登录态的兜底；旧账号在下次成功重登后会迁移到自己的账号目录。
 - 设置 `MAGPIE_INKSTONE_PROFILE` 后，共享目录用该值，账号目录是其兄弟
-  `<MAGPIE_INKSTONE_PROFILE>-<账号>`，而不是其子目录。
+  `<MAGPIE_INKSTONE_PROFILE>-<账号 key>`，而不是其子目录。
+
+### 多账号（添加账号 / 重新登录）
+
+- **添加账号**：magpie 会给这次登录分配一个新的账号 key。账号目录还不存在时，
+  插件用**全新的临时浏览器 profile** 开窗，绝不会继承上一个账号的登录态；
+  登录成功后归档到新账号自己的目录，然后删掉临时目录。
+- **已有账号点重新登录**：magpie 传的是这个账号原来的 key，插件直接复用它的
+  账号目录开窗，会话还在就少一次完整登录。
+- 没有账号 key 的宿主（OpenCode、旧版 magpie）保持原来的共享 profile 行为。
 
 插件不把 token 写到任何其他地方；这个 profile 只用于登录/续期，删掉它只是
 退出登录态，不影响 auth.json 里的 Key。
