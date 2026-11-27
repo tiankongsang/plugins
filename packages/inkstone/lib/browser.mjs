@@ -20,7 +20,7 @@
 // 原生崩溃：收尾时不调用 ws.close()，profile 目录交给系统 rmdir 删。
 
 import { spawn, spawnSync } from "node:child_process"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { profileHasNewCookie, cookieBaseline } from "./cookieProbe.mjs"
@@ -113,11 +113,74 @@ export function requireBrowser(explicit, { candidates = browserCandidates, platf
   throw new Error(msg)
 }
 
-/** 插件专用（可续期）profile 的目录；不同平台放各自的应用数据目录。 */
-export function profileDir(env = process.env, platform = process.platform) {
-  if (env.MAGPIE_INKSTONE_PROFILE) return env.MAGPIE_INKSTONE_PROFILE
-  if (platform === "win32") return join(env.LOCALAPPDATA || env.APPDATA || tmpdir(), "magpie", "inkstone-browser")
-  return join(env.XDG_CONFIG_HOME || join(env.HOME || tmpdir(), ".config"), "magpie", "inkstone-browser")
+/** 把账号标识整理成目录名里安全的片段：只留字母/数字/连字符，过长截断。 */
+export function sanitizeProfileKey(value) {
+  const s = String(value ?? "")
+    .normalize("NFKC")
+    .replace(/[^\p{L}\p{N}_-]+/gu, "-")
+    .replace(/^-+|-+$/g, "")
+    .replace(/-{2,}/g, "-")
+    .slice(0, 48)
+  return s || "anonymous"
+}
+
+/**
+ * 插件专用（可续期）profile 的目录；不同平台放各自的应用数据目录。
+ *
+ * `key` 为空时返回旧版共享目录（兼容既有登录态与测试）；给 key 则返回
+ * 账号专属目录：
+ *   - 有 `MAGPIE_INKSTONE_PROFILE`：账号目录是该目录的兄弟（`<目录>-<key>`），
+ *     避免把账号目录归档进共享目录里造成自递归；
+ *   - 否则沿用平台根，账号目录是 `inkstone-browser-<key>`。
+ */
+export function profileDir(env = process.env, platform = process.platform, key = "") {
+  if (env.MAGPIE_INKSTONE_PROFILE) {
+    const base = String(env.MAGPIE_INKSTONE_PROFILE).replace(/[\\/]+$/, "")
+    return key ? `${base}-${sanitizeProfileKey(key)}` : base
+  }
+  if (platform === "win32") {
+    const root = join(env.LOCALAPPDATA || env.APPDATA || tmpdir(), "magpie")
+    return key ? join(root, `inkstone-browser-${sanitizeProfileKey(key)}`) : join(root, "inkstone-browser")
+  }
+  const root = join(env.XDG_CONFIG_HOME || join(env.HOME || tmpdir(), ".config"), "magpie")
+  return key ? join(root, `inkstone-browser-${sanitizeProfileKey(key)}`) : join(root, "inkstone-browser")
+}
+
+/** 账号专属 profile 目录：与 `profileDir` 的 key 分支保持一致。 */
+export function accountProfileDir(profileKey, env = process.env, platform = process.platform) {
+  return profileDir(env, platform, profileKey)
+}
+
+/**
+ * 登录成功后把共享 profile 归档为账号专属 profile。共享目录继续保留，作为
+ * 尚无 profileKey 的旧登录态的兜底；账号专属目录是后续静默续期的唯一来源。
+ */
+export function archiveProfile(sourceDir, profileKey, { env = process.env, platform = process.platform, log = () => {} } = {}) {
+  const target = accountProfileDir(profileKey, env, platform)
+  if (!sourceDir || !existsSync(sourceDir) || sourceDir === target) return target
+  // 目标绝不能是源目录的子目录，否则递归复制会把自己一遍遍拷进去。
+  if (String(target).startsWith(`${String(sourceDir).replace(/[\\/]+$/, "")}${target[0] === "\\" ? "\\" : "/"}`)) {
+    return target
+  }
+  try {
+    if (existsSync(target)) rmSync(target, { recursive: true, force: true, maxRetries: 3, retryDelay: 300 })
+    mkdirSync(target, { recursive: true, mode: 0o700 })
+    cpSync(sourceDir, target, {
+      recursive: true,
+      force: true,
+      dereference: false,
+      errorOnExist: false,
+      filter: (src) => !/DevToolsActivePort|SingletonLock|SingletonCookie|SingletonSocket/.test(src),
+    })
+  } catch (e) {
+    log(`archiving the account profile failed: ${e?.message ?? e}`)
+    try {
+      rmSync(target, { recursive: true, force: true, maxRetries: 3, retryDelay: 300 })
+    } catch {
+      /* 保留失败的部分，后续登录会重试归档 */
+    }
+  }
+  return target
 }
 
 /** 一次性 profile：登录完就删，不把登录态留在磁盘上。 */
@@ -606,10 +669,10 @@ export async function waitForConsoleWindow(
  *
  * 登录态留在专用 profile 里（keepSignIn），续期和下次登录都直接用它。
  */
-export async function signInWithBrowser({ browserPath, keepSignIn = true, timeoutMs = 8 * 60_000, waitForLogin, loginWait, signal, log = () => {} } = {}) {
+export async function signInWithBrowser({ browserPath, keepSignIn = true, timeoutMs = 8 * 60_000, waitForLogin, loginWait, signal, log = () => {}, profile } = {}) {
   // before the one-off profile is made, so a missing browser leaves no folder
   const exe = requireBrowser(browserPath)
-  const dir = keepSignIn ? profileDir() : oneOffProfileDir()
+  const dir = !keepSignIn ? oneOffProfileDir() : profile || profileDir()
   const cancelled = () => Boolean(signal?.aborted)
   return await exclusive(async () => {
     log("opening the sign-in window")
@@ -691,8 +754,8 @@ export async function signInWithBrowser({ browserPath, keepSignIn = true, timeou
  * 静默续期：专用 profile 里 headless 打开控制台页，SSO 会话还在就会重新
  * 下 `uaa-token`。读不到就返回空串（交给调用方提示重新登录），不抛错。
  */
-export async function renewSilently({ browserPath, timeoutMs = 20_000, log = () => {} } = {}) {
-  const dir = profileDir()
+export async function renewSilently({ browserPath, timeoutMs = 20_000, log = () => {}, profile } = {}) {
+  const dir = profile || profileDir()
   if (!existsSync(dir)) return ""
   // 登录正在进行时不要抢 profile：下一次额度刷新再续。
   if (profileBusy > 0) return ""
