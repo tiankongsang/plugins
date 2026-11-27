@@ -26,11 +26,15 @@ import {
   usersValidate,
   freeGrant,
 } from "./lib/protocol.mjs"
+import { existsSync } from "node:fs"
 import { bootModels, createCatalog, liveRowsOf, publicRowsOf } from "./lib/models.mjs"
 import { cardOf } from "./lib/quota.mjs"
 import { ensureKey, pruneKeys } from "./lib/keys.mjs"
 import { precheckImages, rewriteBodyChanged, rewriteBodyObj, translateError } from "./lib/preflight.mjs"
 import {
+  accountProfileDir,
+  archiveProfile,
+  profileDir,
   readUaaToken,
   requireBrowser,
   renewSilently,
@@ -238,6 +242,25 @@ export async function InkStoneAuthPlugin({ client, magpie } = {}, options = {}) 
       firstNonEmpty(auth?.username, auth?.accountId, auth?.email, auth?.metadata?.username, auth?.metadata?.accountId, auth?.metadata?.email) ?? "",
     ).trim()
 
+  /**
+   * 浏览器登录态对应的账号专属 profile key。新登录会显式写回 `profileKey`；
+   * 旧登录态没有这个字段时，用账号标识算出同一个稳定 key，账号专属目录存在
+   * 就续期该目录，不存在才退回共享目录（由 renew 里的用户校验兜底防串号）。
+   */
+  const profileKeyOf = (auth) => {
+    const explicit = firstNonEmpty(auth?.profileKey, auth?.metadata?.profileKey)
+    if (explicit) return explicit
+    const ident = firstNonEmpty(auth?.username, auth?.accountId, auth?.metadata?.username, auth?.metadata?.accountId)
+    if (!ident) return ""
+    return ident
+  }
+
+  const putProfileKey = (auth, profileKey) => {
+    auth.profileKey = profileKey
+    if (auth?.metadata && typeof auth.metadata === "object") auth.metadata.profileKey = profileKey
+    return auth
+  }
+
   const save = async (auth) => {
     if (typeof client?.auth?.set !== "function") return false
     try {
@@ -257,7 +280,12 @@ export async function InkStoneAuthPlugin({ client, magpie } = {}, options = {}) 
     if (inflight) return inflight
     const flight = (async () => {
       try {
-        const token = await renewSilently({ browserPath, log })
+        const profileKey = profileKeyOf(auth)
+        const accountDir = profileKey ? accountProfileDir(profileKey) : ""
+        // 账号专属目录只在真实归档成功后存在；旧的登录态还没有它时退回共享
+        // profile，避免用一个空目录续期直接失败。
+        const renewalProfile = accountDir && existsSync(accountDir) ? accountDir : ""
+        const token = await renewSilently({ browserPath, log, profile: renewalProfile || undefined })
         if (!token) return ""
         // 同一个 profile 可能同时开着另一个账号的会话：续期回来的 token 不属于
         // 本页的账号，再存回去就会串号，先核对一遍再决定。
@@ -273,6 +301,7 @@ export async function InkStoneAuthPlugin({ client, magpie } = {}, options = {}) 
           }
         }
         putToken(auth, token)
+        if (renewalProfile) putProfileKey(auth, profileKey)
         await save(auth)
         return token
       } finally {
@@ -416,12 +445,16 @@ export async function InkStoneAuthPlugin({ client, magpie } = {}, options = {}) 
           const username = firstNonEmpty(data.name, data.username, data.nickname, data.phone, data.email)
           // 如果账号段读不出，拿 token 的指纹兜底：保证两账号前缀永远不撞。
           const accountIdent = username || `anon-${fingerprint(token).slice(0, 8)}`
+          const profileKey = accountIdent
           const apiKey = await ensureKey(token, accountIdent, {
             apiKey: pasted,
             create: createKeyOn(),
             prune: pruneOn(),
             log,
           })
+          // 登录窗口用的是共享 profile；把刚写下的会话归档到账号专属目录，
+          // 之后的静默续期只读这份账号专属目录，多账号互不串号。
+          if (keepSignInOn()) archiveProfile(profileDir(), profileKey, { log })
           return {
             type: "success",
             access: apiKey,
@@ -431,7 +464,9 @@ export async function InkStoneAuthPlugin({ client, magpie } = {}, options = {}) 
             uaaToken: token,
             accountId: username || `inkstone-${fingerprint(apiKey)}`,
             username,
+            profileKey,
             source: "browser",
+            metadata: { apiKey, uaaToken: token, accountId: username || `inkstone-${fingerprint(apiKey)}`, username, profileKey, source: "browser" },
           }
         } catch (e) {
           return { type: "failed", error: cleanDetail(`InkStone sign-in: ${e?.message ?? e}`) }
