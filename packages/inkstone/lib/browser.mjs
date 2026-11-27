@@ -159,7 +159,8 @@ export function archiveProfile(sourceDir, profileKey, { env = process.env, platf
   const target = accountProfileDir(profileKey, env, platform)
   if (!sourceDir || !existsSync(sourceDir) || sourceDir === target) return target
   // 目标绝不能是源目录的子目录，否则递归复制会把自己一遍遍拷进去。
-  if (String(target).startsWith(`${String(sourceDir).replace(/[\\/]+$/, "")}${target[0] === "\\" ? "\\" : "/"}`)) {
+  const sourceBase = String(sourceDir).replace(/[\\/]+$/, "")
+  if (target.startsWith(`${sourceBase}/`) || target.startsWith(`${sourceBase}\\`)) {
     return target
   }
   try {
@@ -175,9 +176,10 @@ export function archiveProfile(sourceDir, profileKey, { env = process.env, platf
   } catch (e) {
     log(`archiving the account profile failed: ${e?.message ?? e}`)
     try {
+      // 删掉复制了一半的目录：下次续期会退回共享目录，重登时再归档一次。
       rmSync(target, { recursive: true, force: true, maxRetries: 3, retryDelay: 300 })
     } catch {
-      /* 保留失败的部分，后续登录会重试归档 */
+      /* 删不掉就留着，重登时 archiveProfile 会先清空目标再复制 */
     }
   }
   return target
