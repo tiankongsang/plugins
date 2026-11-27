@@ -1,15 +1,19 @@
 // The browser helpers that can be tested without launching a browser: the
 // cookie parse, JWT expiry, argv, and the profile location.
 import "./nonet.mjs"
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { expect, test } from "bun:test"
 import {
+  archiveProfile,
   browserArgs,
   browserCandidates,
   jwtExp,
   profileDir,
   readUaaToken,
   requireBrowser,
+  sanitizeProfileKey,
   tokenFresh,
   waitForConsoleWindow,
   waitForToken,
@@ -100,6 +104,39 @@ test("headless renewal gets its own argv and the profile is per platform", () =>
   expect(profileDir({ HOME: "/home/u" }, "linux").endsWith(join("magpie", "inkstone-browser"))).toBe(true)
 })
 
+test("an account profile is a sibling of the shared profile, and its key is sanitized", () => {
+  expect(sanitizeProfileKey("张三 / 李四")).toBe("张三-李四")
+  expect(sanitizeProfileKey("  !!  ")).toBe("anonymous")
+  // 无 key 时保持旧路径；有 key 时追加 `-<key>`，绝不会落进共享目录内部
+  expect(profileDir({ LOCALAPPDATA: "C:\\Users\\u\\AppData\\Local" }, "win32", "张三")).toBe(
+    join("C:\\Users\\u\\AppData\\Local", "magpie", "inkstone-browser-张三"),
+  )
+  expect(profileDir({ XDG_CONFIG_HOME: "/tmp/cfg" }, "linux", "a/b")).toBe(
+    join("/tmp/cfg", "magpie", "inkstone-browser-a-b"),
+  )
+  expect(profileDir({ MAGPIE_INKSTONE_PROFILE: "/tmp/p" }, "linux", "x/y")).toBe("/tmp/p-x-y")
+  expect(profileDir({ MAGPIE_INKSTONE_PROFILE: "/tmp/p/" }, "linux")).toBe("/tmp/p")
+})
+
+test("archiving a sign-in copies the profile but drops Chromium's transient singleton files", () => {
+  const cfgHome = mkdtempSync(join(tmpdir(), "inkstone-cfg-"))
+  const source = mkdtempSync(join(tmpdir(), "inkstone-shared-"))
+  const env = { XDG_CONFIG_HOME: cfgHome }
+  try {
+    writeFileSync(join(source, "marker.txt"), "signed-in")
+    writeFileSync(join(source, "SingletonLock"), "locked")
+    const target = archiveProfile(source, "acct", { env, platform: "linux" })
+    expect(target).toBe(join(cfgHome, "magpie", "inkstone-browser-acct"))
+    expect(readFileSync(join(target, "marker.txt"), "utf8")).toBe("signed-in")
+    expect(existsSync(join(target, "SingletonLock"))).toBe(false)
+    // the shared profile is left untouched as the fallback for legacy auth
+    expect(existsSync(join(source, "marker.txt"))).toBe(true)
+  } finally {
+    rmSync(source, { recursive: true, force: true })
+    rmSync(cfgHome, { recursive: true, force: true })
+  }
+})
+
 test('off Windows the login wait ends on process exit, never on a title', async () => {
   const { spawn } = await import('node:child_process')
   // a child that stays alive in a non-Windows run must never be treated as
@@ -141,4 +178,3 @@ test('the window title is read on Windows only, even when it already shows the c
     try { child.kill() } catch {}
   }
 })
-
